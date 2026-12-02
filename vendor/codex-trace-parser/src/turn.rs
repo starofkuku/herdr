@@ -201,6 +201,33 @@ pub struct CodexTurn {
     /// catalog budget/truncation notices (Codex v0.146.0+). Empty when no warnings occurred.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// This turn is part of Codex's own approval review, not the user's conversation.
+    ///
+    /// With `approvals_reviewer = auto_review` the reviewer runs inside the same rollout and
+    /// writes its prompt as an ordinary `UserMessage` item, so the review reads as a user turn
+    /// whose message is the entire agent history plus the pending action. Codex's TUI never
+    /// shows it; this flag is what lets every other reader agree.
+    #[serde(skip)]
+    pub(crate) internal_review: bool,
+}
+
+/// Openings of Codex's approval-review prompts.
+///
+/// Fixed wording from Codex itself, both variants of the same request: the first review of an
+/// action, and each later one that only carries what happened since. Matching the opening rather
+/// than searching the body keeps a real user message that merely quotes one of these from being
+/// dropped.
+const REVIEW_PROMPT_OPENINGS: &[&str] = &[
+    "The following is the Codex agent history whose request action you are assessing",
+    "The following is the Codex agent history added since your last approval assessment",
+];
+
+/// Whether a message is Codex's own approval-review prompt.
+pub(crate) fn is_approval_review_prompt(text: &str) -> bool {
+    let text = text.trim_start();
+    REVIEW_PROMPT_OPENINGS
+        .iter()
+        .any(|opening| text.starts_with(opening))
 }
 
 impl CodexTurn {
@@ -234,6 +261,7 @@ impl CodexTurn {
             memories: Vec::new(),
             audio_transcript: Vec::new(),
             warnings: Vec::new(),
+            internal_review: false,
         }
     }
 }
@@ -346,7 +374,12 @@ impl IncrementalTurnParser {
             }
         }
 
-        let mut result: Vec<CodexTurn> = turns.into_values().collect();
+        // A review turn holds no conversation: its whole body is the reviewer's prompt and its
+        // verdict, so it is dropped rather than rendered as an empty bubble with a wall of text.
+        let mut result: Vec<CodexTurn> = turns
+            .into_values()
+            .filter(|turn| !turn.internal_review)
+            .collect();
         result.sort_by_key(|t| t.started_at.unwrap_or(0));
         calculate_turn_token_usage(&mut result);
         result
@@ -961,6 +994,10 @@ fn handle_item_completed(
     };
     let timestamp = entry.timestamp.as_deref().unwrap_or("");
 
+    if turn.internal_review {
+        return;
+    }
+
     match item_type {
         "UserMessage" => {
             if turn.user_message.is_none() {
@@ -968,6 +1005,13 @@ fn handle_item_completed(
                     .get("content")
                     .map(extract_content_text)
                     .unwrap_or_default();
+                // The reviewer's prompt arrives as a user message; the turn it opens is
+                // Codex's, not the reader's, so it is marked and the rest of that turn is
+                // dropped with it.
+                if is_approval_review_prompt(&text) {
+                    turn.internal_review = true;
+                    return;
+                }
                 if !text.is_empty() {
                     turn.user_message = Some(text);
                 }
@@ -1519,7 +1563,11 @@ fn handle_response_item(
                 if turn.user_message.is_none() {
                     let text = extract_content_text(payload);
                     if !text.is_empty() {
-                        turn.user_message = Some(text);
+                        if is_approval_review_prompt(&text) {
+                            turn.internal_review = true;
+                        } else {
+                            turn.user_message = Some(text);
+                        }
                     }
                 }
             }
@@ -1534,7 +1582,11 @@ fn handle_response_item(
                     let input = payload.get("input").unwrap_or(payload);
                     let text = extract_content_text(input);
                     if !text.is_empty() {
-                        turn.user_message = Some(text);
+                        if is_approval_review_prompt(&text) {
+                            turn.internal_review = true;
+                        } else {
+                            turn.user_message = Some(text);
+                        }
                     }
                 }
                 if let Some(ctx) = payload.get("context") {
@@ -1568,7 +1620,11 @@ fn handle_response_item(
                 if turn.user_message.is_none() {
                     let text = extract_content_text(payload);
                     if !text.is_empty() {
-                        turn.user_message = Some(text);
+                        if is_approval_review_prompt(&text) {
+                            turn.internal_review = true;
+                        } else {
+                            turn.user_message = Some(text);
+                        }
                     }
                 }
             }
@@ -5146,5 +5202,110 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["follow-up answer"]
         );
+    }
+}
+
+#[cfg(test)]
+mod approval_review_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn review_turn(turn_id: &str, opening: &str) -> Vec<RawEntry> {
+        vec![
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:25:27Z".into()),
+                payload: json!({"type": "task_started", "turn_id": turn_id}),
+                raw: Value::Null,
+            },
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:25:28Z".into()),
+                payload: json!({
+                    "type": "item_completed",
+                    "turn_id": turn_id,
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": format!("{opening}\n>>> RETAINED USER INSTRUCTIONS START\n…\n>>> APPROVAL REQUEST END")}]}
+                }),
+                raw: Value::Null,
+            },
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:25:29Z".into()),
+                payload: json!({
+                    "type": "item_completed",
+                    "turn_id": turn_id,
+                    "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": "{\"outcome\":\"allow\"}"}]}
+                }),
+                raw: Value::Null,
+            },
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:25:30Z".into()),
+                payload: json!({"type": "task_complete", "turn_id": turn_id}),
+                raw: Value::Null,
+            },
+        ]
+    }
+
+    fn real_turn(turn_id: &str, text: &str) -> Vec<RawEntry> {
+        vec![
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:26:00Z".into()),
+                payload: json!({"type": "task_started", "turn_id": turn_id}),
+                raw: Value::Null,
+            },
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:26:01Z".into()),
+                payload: json!({
+                    "type": "item_completed",
+                    "turn_id": turn_id,
+                    "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}
+                }),
+                raw: Value::Null,
+            },
+            RawEntry {
+                entry_type: "event_msg".into(),
+                timestamp: Some("2026-12-01T23:26:02Z".into()),
+                payload: json!({"type": "task_complete", "turn_id": turn_id}),
+                raw: Value::Null,
+            },
+        ]
+    }
+
+    #[test]
+    fn approval_review_turns_are_dropped_from_the_conversation() {
+        for opening in REVIEW_PROMPT_OPENINGS {
+            let mut entries = review_turn("review-1", opening);
+            entries.extend(real_turn("real-1", "帮我把这个 bug 修了"));
+            let turns = build_turns(&entries);
+            assert_eq!(turns.len(), 1, "only the real turn survives ({opening})");
+            assert_eq!(turns[0].user_message.as_deref(), Some("帮我把这个 bug 修了"));
+            assert!(
+                turns[0]
+                    .agent_messages
+                    .iter()
+                    .all(|m| !m.text.contains("outcome")),
+                "the reviewer's verdict must not leak into the next turn"
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_message_that_merely_mentions_the_review_text_is_kept() {
+        let quoted = "我在排查：The following is the Codex agent history whose request action you are assessing 这句话是从哪来的？";
+        let turns = build_turns(&real_turn("real-2", quoted));
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].user_message.as_deref(), Some(quoted));
+    }
+
+    #[test]
+    fn the_review_opening_match_ignores_leading_whitespace() {
+        assert!(is_approval_review_prompt(&format!(
+            "\n  {} 落后",
+            REVIEW_PROMPT_OPENINGS[0]
+        )));
+        assert!(!is_approval_review_prompt("普通的用户消息"));
     }
 }

@@ -435,7 +435,10 @@ pub(crate) fn transcript_for_thread(thread_id: &str) -> Option<std::path::PathBu
                 continue;
             };
             if name.starts_with("rollout-") && name.ends_with(".jsonl") && name.contains(id) {
-                return Some(path);
+                if is_conversation_rollout(&path) {
+                    return Some(path);
+                }
+                continue;
             }
         }
     }
@@ -489,6 +492,9 @@ pub(crate) fn discover_transcript(cwd: Option<&Path>) -> Option<std::path::PathB
             {
                 continue;
             }
+            if !is_conversation_rollout(&path) {
+                continue;
+            }
             if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
                 newest = Some((modified, path.clone()));
             }
@@ -532,6 +538,33 @@ fn forked_from_ids(root: &Path) -> std::collections::HashSet<String> {
         }
     }
     ids
+}
+
+/// Whether a rollout holds a conversation a pane can show.
+///
+/// Codex writes its own machinery into the same folder: an approval review
+/// (`guardian_review`) per escalation, and subagents (`subagent`) per spawn. They
+/// share the cwd, so "the newest rollout for this directory" is routinely one of
+/// them — which bound a pane to the reviewer's log, full of approval prompts and
+/// no conversation at all. Only a `user` thread is the pane's own.
+fn is_conversation_rollout(path: &Path) -> bool {
+    let Some(meta) = first_session_meta(path) else {
+        // An unreadable first record is not evidence against it; the reader that
+        // follows will say so.
+        return true;
+    };
+    if let Some(source) = meta.get("thread_source").and_then(Value::as_str) {
+        if source != "user" {
+            return false;
+        }
+    }
+    // Older rollouts have no `thread_source`; a subagent is still marked in source.
+    if let Some(source) = meta.get("source") {
+        if source.get("subagent").is_some() {
+            return false;
+        }
+    }
+    true
 }
 
 /// The `payload` of a rollout's first `session_meta` record.
@@ -622,6 +655,36 @@ mod tests {
             &[r#"{"type":"session_meta","payload":{"session_id":"only-session-id"}}"#],
         );
         assert_eq!(thread_id(&path).as_deref(), Some("only-session-id"));
+    }
+
+    #[test]
+    fn review_and_subagent_rollouts_are_not_a_pane_conversation() {
+        let review = rollout(
+            "review",
+            &[
+                r#"{"type":"session_meta","payload":{"id":"r","thread_source":"guardian_review","source":{"subagent":{"other":"guardian"}}}}"#,
+            ],
+        );
+        assert!(!is_conversation_rollout(&review));
+
+        let spawned = rollout(
+            "subagent",
+            &[r#"{"type":"session_meta","payload":{"id":"s","thread_source":"subagent"}}"#],
+        );
+        assert!(!is_conversation_rollout(&spawned));
+
+        let user = rollout(
+            "user",
+            &[r#"{"type":"session_meta","payload":{"id":"u","thread_source":"user"}}"#],
+        );
+        assert!(is_conversation_rollout(&user));
+
+        // Rollouts written before `thread_source` existed are user conversations.
+        let legacy = rollout(
+            "legacy",
+            &[r#"{"type":"session_meta","payload":{"id":"l","session_id":"l"}}"#],
+        );
+        assert!(is_conversation_rollout(&legacy));
     }
 
     #[test]
