@@ -292,7 +292,7 @@ mod tests {
     ///
     /// The digest covers the sidebar footer, which renders the build's version
     /// and the footer's load row, so it changes whenever either changes and must
-    /// be re-pinned: `96cb576c…` is the 0.8.11 rendering with the collapsed load
+    /// be re-pinned: `cb2f4e76…` is the 0.8.12 rendering with the collapsed load
     /// row, and the same value on Linux and macOS is what makes the pin portable
     /// rather than platform-local.
     #[tokio::test]
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(frame.hyperlinks, vec![uri.to_owned()]);
         assert_eq!(
             frame_digest(&frame),
-            "96cb576cb42cf8901e9e12a1b8e8190acff66bbc0c2de02558cb68000f336bfa"
+            "cb2f4e768bb47f0d52d0c70f782c70d119f9a9caa662c943d31804f28f030994"
         );
     }
 
